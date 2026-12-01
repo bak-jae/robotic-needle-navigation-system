@@ -18,8 +18,8 @@ try:
 except Exception:
     cv2 = None
 
-# Recommended: add ``slicer_modules`` to Slicer's additional module paths and
-# select the Needle Navigation module. This file remains available for legacy use.
+# Run in Slicer Python Interactor:
+#   exec(open("/path/to/robotic-needle-navigation-system/src/ros2_epos_cmd/scripts/preview_move_capture.py").read())
 
 TRANSFORM_NAME = "NeedleMove"
 ENCODER_TRANSFORM_NAME = "NeedleMoveEncoder"
@@ -43,6 +43,7 @@ D_SLIDER_SCALE = 100.0
 CLICK_SLICE_VIEWS = ("Red",)
 EXECUTE_DEFAULT_STROKE_MM = 5.0
 EXECUTE_DEFAULT_CYCLE_SEC = 1.0
+DEFAULT_SAMPLE_CYCLES = 3
 LINEAR_CMD_SIGN = -1.0
 
 x0 = 0.0
@@ -64,19 +65,20 @@ BASE_ROT_SIGN = -1.0
 EXTRA_ROT_DEG = 180.0
 EXTRA_ROT_AXIS = "Y"
 VOLUME_NODE_NAME = "Image_Reference"
-VOLUME_PREVIEW_INTERVAL_MS = 50
+VOLUME_PREVIEW_INTERVAL_MS = 33  # Approximately 30 FPS with an integer-millisecond timer.
 VOLUME_PREVIEW_WIDTH = 384
 VOLUME_PROJECTION_MODE = "Max"
+# Keep recordings outside version control; an environment override supports
+# workstation-specific output storage without editing this control script.
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[3]
 VOLUME_RECORD_OUTPUT_DIR = os.environ.get(
-    "NEEDLE_RECORD_DIR",
-    str(PROJECT_ROOT / "runtime" / "volume_recordings"),
+    "NEEDLE_RECORD_DIR", str(PROJECT_ROOT / "runtime" / "volume_recordings")
 )
 BOUNDARY_LINE_THICKNESS = 0.2
 BOUNDARY_GLYPH_SCALE = 0.2
 LINEAR_MM_PER_REV = 2.0
 LINEAR_GEAR_RATIO = 57.0 / 13.0
-DEFAULT_ROTATIONAL_SPEED_RPM = 3
+DEFAULT_ROTATIONAL_SPEED_RPM = 4
 DEFAULT_LINEAR_SPEED_MM_PER_S = 60.0
 PNG_COMPRESSION = 1
 MOVE_D_TOL_MM = 0.1
@@ -91,6 +93,13 @@ def next_sequence_dir(output_dir):
     os.makedirs(output_dir, exist_ok=True)
     seq_re = re.compile(r"^seq_(\d+)$")
     max_index = 0
+    # Per-output-directory numbering floor; existing sessions always win when
+    # their number is higher. The marker never renames or overwrites recordings.
+    try:
+        with open(os.path.join(output_dir, ".sequence_start_index"), encoding="utf-8") as stream:
+            max_index = max(max_index, int(stream.read().strip()) - 1)
+    except (OSError, ValueError):
+        pass
     for name in os.listdir(output_dir):
         path = os.path.join(output_dir, name)
         if not os.path.isdir(path):
@@ -381,18 +390,10 @@ rosNode = rosLogic.GetDefaultROS2Node()
 if rosNode is None:
     raise RuntimeError("Default ROS2 node is not available in Slicer")
 
-# If the script is re-run, previously created nodes can remain in the ROS2 node.
-# Remove by topic first to avoid duplicate subscriber/publisher errors.
-for _topic in (TOPIC_STATE_THETA, TOPIC_STATE_LINEAR):
-    try:
-        rosNode.RemoveAndDeleteSubscriberNode(_topic)
-    except Exception:
-        pass
-for _topic in (TOPIC_CMD_THETA, TOPIC_CMD_LINEAR, TOPIC_CMD_THETA_VELOCITY, TOPIC_CMD_LINEAR_VELOCITY):
-    try:
-        rosNode.RemoveAndDeletePublisherNode(_topic)
-    except Exception:
-        pass
+# Reuse endpoints already present in the MRML scene.  Calling the native
+# RemoveAndDelete API for a missing topic leaves noisy warnings and is unsafe
+# during scripted-module reload, while the helpers below already prevent
+# duplicate endpoints by topic.
 pubTheta = get_or_create_publisher(rosNode, TOPIC_CMD_THETA)
 pubLinear = get_or_create_publisher(rosNode, TOPIC_CMD_LINEAR)
 pubThetaVelocity = get_or_create_publisher(rosNode, TOPIC_CMD_THETA_VELOCITY)
@@ -470,6 +471,7 @@ class NeedleSlicerClosedLoop(qt.QWidget):
         self._volume_fps_window_start = None
         self._volume_fps_window_frames = 0
         self._volume_fps = 0.0
+        self._volume_preview_trace_logged = False
         self._recording = False
         self._video_writer = None
         self._video_path = None
@@ -513,7 +515,7 @@ class NeedleSlicerClosedLoop(qt.QWidget):
         self.executeCountSpin = qt.QSpinBox()
         self.executeCountSpin.setMinimum(1)
         self.executeCountSpin.setMaximum(1000)
-        self.executeCountSpin.setValue(1)
+        self.executeCountSpin.setValue(DEFAULT_SAMPLE_CYCLES)
         self.executeCountSpin.setSuffix(" cycles")
         self.moveButton = qt.QPushButton("Move")
         self.moveButton.setEnabled(False)
@@ -1217,6 +1219,9 @@ class NeedleSlicerClosedLoop(qt.QWidget):
         ).copy()
 
     def update_volume_preview(self):
+        if not self._volume_preview_trace_logged:
+            print("[NeedleNavigation:callback] first legacy volume preview", flush=True)
+            self._volume_preview_trace_logged = True
         try:
             frame, volume_shape, volume_dtype, projection_info = self.capture_volume_numpy()
         except Exception as exc:
