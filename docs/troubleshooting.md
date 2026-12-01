@@ -46,8 +46,8 @@ source /path/to/ros2_ws/install/setup.bash
 Apply `patches/slicer_ros2_humble_rosbag_services.patch` to the pinned SlicerROS2 commit.
 It excludes service definitions absent from the verified Humble interface set.
 
-## No CAN traffic or bridge fails to open EPOS4
+## Encoder state is missing in the module
 
-Check `ip -details link show can0`, bitrate 1,000,000, adapter name, power, termination, and
-node IDs. `interface_name`/`port_name` in `epos.yaml` are Maxon EPOS library identifiers and
-may not exactly match Linux SocketCAN naming on a different adapter.
+Check whether the bridge is present in `ros2 node list` and whether messages arrive on
+`/needle/state/theta_deg` and `/needle/state/d_mm`. Launch Slicer from the same ROS
+environment and check the feedback rates in the module panel.

@@ -3,9 +3,7 @@
 ```mermaid
 flowchart LR
   subgraph WIN["Windows acquisition PC"]
-    ARTUS["Telemed ArtUS<br/>ultrasound hardware"]
-    PLUS["PlusServer 2.8.0<br/>Telemed Win32"]
-    ARTUS --> PLUS
+    PLUS["PLUS image stream"]
   end
 
   subgraph SLICER["3D Slicer 5.6.2 process"]
@@ -27,17 +25,11 @@ flowchart LR
     DETECT["/needle_tracker_node<br/>SmallUNet Python process"]
   end
 
-  subgraph HW["Motor hardware"]
-    EPOS["EPOS4<br/>theta + linear"]
-  end
-
   PLUS -- "OpenIGTLink IMAGE<br/>IP/port configurable" --> OIGTL
   ROS2EXT -- "projection + encoder pixel geometry" --> DETECT
   DETECT -- "numeric result + mono8 preview" --> ROS2EXT
   ROS2EXT -- "/needle/cmd/*" --> BRIDGE
   BRIDGE -- "/needle/state/*" --> ROS2EXT
-  BRIDGE -- "EPOS Command Library / CAN" --> EPOS
-  EPOS -- "encoder counts" --> BRIDGE
 ```
 
 The Slicer Python module owns visualization, user interaction, recording, projection, and
