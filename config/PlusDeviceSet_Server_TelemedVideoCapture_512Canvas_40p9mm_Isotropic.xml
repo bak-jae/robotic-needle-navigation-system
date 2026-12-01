@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PlusConfiguration version="2.1" PlusRevision="Plus-2.9.0.299dfa5c - Win64">
+  <DataCollection StartupDelaySec="1">
+    <DeviceSet
+      Name="PlusServer: Telemed 512 canvas, square pixels, height 40.9 mm"
+      Description="Native 512x512 canvas with original side padding retained" />
+
+    <!--
+      Keep the original 512x512 acquisition without stretching or cropping.
+      Active ultrasound: 479 columns, native I=16..494, height 512 pixels.
+      Keep 16 left and 17 right padding columns. The active physical field is
+      38.2638671875 mm wide and 40.9 mm deep at the vertical-derived scale.
+    -->
+    <Device
+      Id="VideoDevice"
+      Type="TelemedVideo"
+      FrameSize="512 512 1"
+      ProbeId="0"
+      DepthMm="40"
+      FrequencyMhz="10"
+      DynRangeDb="72"
+      GainPercent="40"
+      PowerDb="0"
+      FocusDepthPercent="57.1429">
+      <DataSources>
+        <!-- No ClipRectangleOrigin / ClipRectangleSize: transmit full canvas. -->
+        <DataSource Type="Video" Id="Video" PortUsImageOrientation="UN" />
+      </DataSources>
+      <OutputChannels>
+        <OutputChannel Id="VideoStream" VideoDataSourceId="Video" />
+      </OutputChannels>
+    </Device>
+    <Device
+      Id="CaptureDevice"
+      Type="VirtualCapture"
+      BaseFilename="RecordingTest.igs.mha"
+      EnableCapturingOnStart="FALSE"
+      EnableCapturing="FALSE"
+      EnableFileCompression="FALSE"
+      EnableCaptureOnStart="FALSE"
+      RequestedFrameRate="15">
+      <InputChannels>
+        <InputChannel Id="VideoStream" />
+      </InputChannels>
+      <Parameters />
+    </Device>
+  </DataCollection>
+
+  <CoordinateDefinitions>
+    <!--
+      X spacing = Y spacing = 40.9 / 512 = 0.0798828125 mm/pixel.
+      Y spacing = 40.9 / 512 = 0.0798828125000 mm/pixel.
+      X origin = -16 * X spacing = -1.278125 mm, so the active
+      left edge I=16 stays at X=0 as in the previous cropped profile.
+      Entire canvas width = 40.9 mm, INCLUDING side padding.
+      The previous 38.5 mm horizontal estimate is not used in this profile.
+      DepthMm=40 above is the acquisition setting, not the measured FOV
+      used for this physical image transform.
+    -->
+    <Transform From="Image" To="Reference"
+      Matrix="
+        0.0798828125000  0                0    -1.2781250000000
+        0                0.0798828125000  0     0
+        0                0                0.2   0
+        0                0                0     1"
+      Date="2026.11.02 00:00:00" />
+    <Transform From="Needle" To="Reference"
+      Matrix="
+        1  0  0   23
+        0  1  0  -70
+        0  0  1    0
+        0  0  0    1"
+      Date="2026-04-29 02:00:47.f" />
+  </CoordinateDefinitions>
+
+  <PlusOpenIGTLinkServer
+    MaxNumberOfIgtlMessagesToSend="1"
+    MaxTimeSpentWithProcessingMs="50"
+    ListeningPort="18944"
+    SendValidTransformsOnly="true"
+    OutputChannelId="VideoStream">
+    <DefaultClientInfo>
+      <MessageTypes>
+        <Message Type="IMAGE" />
+      </MessageTypes>
+      <ImageNames>
+        <Image Name="Image" EmbeddedTransformToFrame="Reference" />
+      </ImageNames>
+    </DefaultClientInfo>
+  </PlusOpenIGTLinkServer>
+  <Parameters />
+  <UsImagingParameters>
+    <Parameter Name="DepthMm" Value="40" />
+    <Parameter Name="DynRangeDb" Value="72" />
+    <Parameter Name="FocusDepthPercent" Value="57.1429" />
+    <Parameter Name="FrequencyMhz" Value="10" />
+    <Parameter Name="GainPercent" Value="40" />
+    <Parameter Name="PowerDb" Value="0" />
+  </UsImagingParameters>
+</PlusConfiguration>

@@ -17,10 +17,11 @@ launcher.  This is not a generic loader for unrelated architectures.
 
 Coordinate contract
 -------------------
-Inference and all ``TrackingResult`` points use a canonical 512x512 image.  The
-ROS adapter converts native encoder pixels into this space.  ``draw_overlay`` maps
-the points back to native image dimensions so visualization never stretches the
-ultrasound image.
+The network receives a single native-to-model square bilinear resize. All
+``TrackingResult`` points use the training script's canonical 512x512 coordinate
+system; no 512x512 image is materialized. The ROS adapter, ROI/prior grids,
+``draw_overlay``, captures, and Slicer use pixel_coordinates.py for the forward
+and inverse scale/flip mapping. Native image dimensions/spacing are preserved.
 """
 
 from __future__ import annotations
@@ -36,9 +37,17 @@ import cv2
 import numpy as np
 import torch
 import torch.nn as nn
+from PIL import Image
+
+try:
+    from .capture_io import raw_cnn_peak
+    from . import pixel_coordinates as pixels
+except ImportError:
+    from capture_io import raw_cnn_peak
+    import pixel_coordinates as pixels
 
 
-CANONICAL_SIZE = 512
+CANONICAL_SIZE = pixels.CANONICAL_SIZE
 
 
 @dataclass
@@ -68,9 +77,14 @@ class TrackingResult:
     reason: str = ""
     visible_run_count: int = 0
     cnn_value: Optional[float] = None
+    previous_cnn_value: Optional[float] = None
     final_score: Optional[float] = None
     displacement_error_px: Optional[float] = None
     trajectory_score: Optional[float] = None
+    # Pure network evidence: never confuse the fused pre_x/pre_y with CNN-only.
+    cnn_x: Optional[float] = None
+    cnn_y: Optional[float] = None
+    cnn_peak_value: Optional[float] = None
 
 
 class ConvBlock(nn.Module):
@@ -163,10 +177,17 @@ def normalize_map(values: np.ndarray) -> np.ndarray:
 
 def valid_encoder_tip(encoder_tip):
     """Return whether an encoder prior lies inside the canonical image."""
-    if encoder_tip is None:
-        return False
-    x_coord, y_coord = encoder_tip
-    return 0 <= float(x_coord) < CANONICAL_SIZE and 0 <= float(y_coord) < CANONICAL_SIZE
+    return pixels.inside_canonical(encoder_tip)
+
+
+def sample_map_at_512(map_values: np.ndarray, x_512: float, y_512: float) -> float:
+    """Sample a model-resolution map at a canonical 512-space point."""
+    height, width = map_values.shape
+    map_x, map_y = pixels.from_canonical((x_512, y_512), (height, width))
+    x_coord, y_coord = int(round(map_x)), int(round(map_y))
+    x_coord = min(max(x_coord, 0), width - 1)
+    y_coord = min(max(y_coord, 0), height - 1)
+    return float(map_values[y_coord, x_coord])
 
 
 def point_in_image(x_coord, y_coord, margin_px=0.0):
@@ -204,22 +225,15 @@ def encoder_needle_in_image(encoder_state: EncoderState, margin_px=0.0):
 
 def circular_mask(center_x_512, center_y_512, image_size, radius_px_512):
     """Build the encoder-centered candidate ROI at the model heatmap resolution."""
-    scale = image_size / CANONICAL_SIZE
-    cx = center_x_512 * scale
-    cy = center_y_512 * scale
-    radius = radius_px_512 * scale
-    yy, xx = np.ogrid[:image_size, :image_size]
-    return ((xx - cx) ** 2 + (yy - cy) ** 2) <= radius * radius
+    xx, yy = pixels.canonical_grid((image_size, image_size))
+    return ((xx - center_x_512) ** 2 + (yy - center_y_512) ** 2) <= radius_px_512 ** 2
 
 
 def gaussian_tip_prior(center_x_512, center_y_512, image_size, sigma_px_512):
     """Build a soft encoder prior at the model heatmap resolution."""
-    scale = image_size / CANONICAL_SIZE
-    cx = center_x_512 * scale
-    cy = center_y_512 * scale
-    sigma = sigma_px_512 * scale
-    yy, xx = np.mgrid[:image_size, :image_size]
-    return np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sigma * sigma)).astype(np.float32)
+    xx, yy = pixels.canonical_grid((image_size, image_size))
+    return np.exp(-((xx - center_x_512) ** 2 + (yy - center_y_512) ** 2)
+                  / (2.0 * sigma_px_512 ** 2)).astype(np.float32)
 
 
 def shift_array(values, dx, dy):
@@ -351,23 +365,36 @@ class NeedleRealtimeTracker:
         cnn_weight: float = 1.0,
         motion_weight: float = 0.0,
         tip_weight: float = 0.5,
-        tip_sigma_px: float = 35.0,
+        # P68 profile selected on seq_011/012, applied 2026-11-02. These widths
+        # use canonical-512 coordinates; CNN weights/coordinate rules are kept.
+        # In gaussian mode displacement_sigma_px is a Gaussian width, not s_d.
+        tip_sigma_px: float = 21.1,
         displacement_weight: float = 0.5,
-        displacement_sigma_px: float = 16.0,
+        displacement_sigma_px: float = 7.3,
         displacement_penalty_cap: float = 3.0,
         trajectory_weight: float = 0.25,
-        trajectory_sigma_px: float = 12.0,
+        trajectory_sigma_px: float = 5.7,
         trajectory_min_history: int = 10,
-        conditional_kalman_jump_threshold_px: float = 12.0,
-        encoder_static_hold_threshold_px: float = 0.0,
-        encoder_static_hold_min_jump_px: float = 12.0,
+        conditional_kalman_jump_threshold_px: float = 30.0,
+        encoder_static_hold_threshold_px: float = 5.0,
+        cnn_static_hold_enabled: bool = True,
+        cnn_hold_absolute_threshold: float = 0.6,
+        cnn_hold_margin: float = 0.1,
+        cnn_hold_ratio: float = 1.3,
         start_after_valid_encoder_frames: int = 10,
         require_encoder_needle_visible: bool = True,
         encoder_visible_margin_px: float = 0.0,
         min_motion_displacement_px: float = 1.0,
         kalman_process_noise: float = 1.0,
         kalman_measurement_noise: float = 16.0,
+        encoder_static_hold_min_jump_px: float = 30.0,
+        displacement_mode: str = "gaussian",
     ):
+        if displacement_mode not in ("gaussian", "penalty"):
+            raise ValueError("displacement_mode must be gaussian or penalty")
+        if not all(math.isfinite(v) and v > 0 for v in
+                   (tip_sigma_px, displacement_sigma_px, trajectory_sigma_px)):
+            raise ValueError("All scoring widths must be finite and positive")
         use_cuda = torch.cuda.is_available() if device == "auto" else device == "cuda"
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA was requested, but torch.cuda.is_available() is False.")
@@ -383,6 +410,7 @@ class NeedleRealtimeTracker:
             tip_sigma_px=tip_sigma_px,
             displacement_weight=displacement_weight,
             displacement_sigma_px=displacement_sigma_px,
+            displacement_mode=displacement_mode,
             displacement_penalty_cap=displacement_penalty_cap,
             trajectory_weight=trajectory_weight,
             trajectory_sigma_px=trajectory_sigma_px,
@@ -394,6 +422,10 @@ class NeedleRealtimeTracker:
         self.conditional_kalman_jump_threshold_px = conditional_kalman_jump_threshold_px
         self.encoder_static_hold_threshold_px = encoder_static_hold_threshold_px
         self.encoder_static_hold_min_jump_px = encoder_static_hold_min_jump_px
+        self.cnn_static_hold_enabled = cnn_static_hold_enabled
+        self.cnn_hold_absolute_threshold = cnn_hold_absolute_threshold
+        self.cnn_hold_margin = cnn_hold_margin
+        self.cnn_hold_ratio = cnn_hold_ratio
         self.start_after_valid_encoder_frames = start_after_valid_encoder_frames
         self.require_encoder_needle_visible = require_encoder_needle_visible
         self.encoder_visible_margin_px = encoder_visible_margin_px
@@ -403,6 +435,13 @@ class NeedleRealtimeTracker:
         self.kalman = PointKalmanFilter(kalman_process_noise, kalman_measurement_noise)
         self.visible_run_count = 0
         self.was_visible = False
+        # Adjust keeps Slicer's press-time radius. During corrected reinsertion,
+        # the circle follows each frame's matched encoder tip; other phases and
+        # post-Adjust display use the centre supplied by Slicer. Absolute tip
+        # and trajectory scoring remain disabled throughout Adjust mode.
+        self.adjust_roi_512 = None
+        self.adjust_relative_motion_enabled = False
+        self.adjust_follow_encoder_center = False
 
         self.model = SmallUNet(base_channels=base_channels).to(self.device)
         self.model.load_state_dict(
@@ -410,20 +449,65 @@ class NeedleRealtimeTracker:
         )
         self.model.eval()
 
-    def reset(self):
-        """Discard temporal state when the encoder needle leaves the image."""
+    def _reset_temporal_state(self):
+        """Discard candidate history without re-enabling the normal warm-up gate."""
         self.image_history.clear()
         self.tracking_history.clear()
         self.kalman.reset()
+
+    def reset(self):
+        """Discard all tracking state when the encoder needle leaves the image."""
+        self._reset_temporal_state()
         self.visible_run_count = 0
         self.was_visible = False
+
+    def configure_adjust_roi(
+        self,
+        enabled,
+        center_x=None,
+        center_y=None,
+        radius_px=None,
+        relative_motion_enabled=False,
+        reset_temporal=False,
+        follow_encoder_center=False,
+    ):
+        """Keep the supplied radius; optionally centre the ROI on live encoders.
+
+        The centre uses the same canonical-512 encoder sample as the inference
+        priors, rather than the commanded final position or the last detection.
+        A false flag preserves the former fixed-circle behaviour for old callers.
+        """
+        if not enabled:
+            self.adjust_roi_512 = None
+            self.adjust_relative_motion_enabled = False
+            self.adjust_follow_encoder_center = False
+            if reset_temporal:
+                self._reset_temporal_state()
+            return
+
+        values = (center_x, center_y, radius_px)
+        if any(value is None or not math.isfinite(float(value)) for value in values):
+            raise ValueError("Adjust ROI needs finite center and radius values")
+        radius_px = float(radius_px)
+        if radius_px <= 0.0:
+            raise ValueError("Adjust ROI radius must be greater than zero")
+        self.adjust_roi_512 = (
+            float(center_x),
+            float(center_y),
+            radius_px,
+        )
+        self.adjust_relative_motion_enabled = bool(relative_motion_enabled)
+        self.adjust_follow_encoder_center = bool(follow_encoder_center)
+        if reset_temporal:
+            self._reset_temporal_state()
 
     @torch.no_grad()
     def update(self, frame, encoder_state: Optional[EncoderState] = None) -> TrackingResult:
         """Process one native-size grayscale/BGR frame and return a 512-space tip."""
-        canonical_gray = self._prepare_canonical_gray(frame)
+        gray = self._prepare_native_gray(frame)
         encoder_state = encoder_state or EncoderState()
         encoder_visible = encoder_needle_in_image(encoder_state, self.encoder_visible_margin_px)
+        adjust_roi_active = self.adjust_roi_512 is not None
 
         if self.require_encoder_needle_visible and not encoder_visible:
             self.reset()
@@ -437,12 +521,18 @@ class NeedleRealtimeTracker:
             self.was_visible = False
 
         if self.visible_run_count <= self.start_after_valid_encoder_frames:
-            self.image_history.append({"image": self._model_input_array(canonical_gray), "encoder_tip": self._encoder_tip_tuple(encoder_state)})
+            self.image_history.append({"image": self._model_input_array(gray), "encoder_tip": self._encoder_tip_tuple(encoder_state)})
             return TrackingResult(detected=False, reason="warmup", visible_run_count=self.visible_run_count)
 
-        image_array = self._model_input_array(canonical_gray)
+        image_array = self._model_input_array(gray)
         tensor = torch.from_numpy(image_array).unsqueeze(0).unsqueeze(0).to(self.device)
         cnn_map = self.model(tensor).detach().cpu().numpy()[0, 0].astype(np.float32)
+        # A malformed heatmap must never be interpreted using the configured
+        # dimensions: that would place an otherwise plausible peak elsewhere.
+        if cnn_map.shape != (self.image_size, self.image_size) or not np.all(np.isfinite(cnn_map)):
+            self._reset_temporal_state()
+            return TrackingResult(detected=False, reason="invalid_heatmap")
+        cnn_x, cnn_y, cnn_peak_value = raw_cnn_peak(cnn_map)
 
         encoder_tip = self._encoder_tip_tuple(encoder_state)
         if valid_encoder_tip(encoder_tip):
@@ -451,6 +541,10 @@ class NeedleRealtimeTracker:
             motion_map = np.zeros_like(cnn_map, dtype=np.float32)
 
         selected, expected_position, encoder_valid, encoder_x, encoder_y = self._select_candidate(cnn_map, motion_map, encoder_tip)
+        if selected is None:
+            self._reset_temporal_state()
+            return TrackingResult(detected=False, reason="no_candidate_in_roi",
+                                  cnn_x=cnn_x, cnn_y=cnn_y, cnn_peak_value=cnn_peak_value)
         previous_position = None
         if self.tracking_history:
             previous_position = (self.tracking_history[-1]["final_x"], self.tracking_history[-1]["final_y"])
@@ -460,6 +554,10 @@ class NeedleRealtimeTracker:
         used_kalman = pre_jump_px is not None and pre_jump_px >= self.conditional_kalman_jump_threshold_px
         final_x = kalman_x if used_kalman else pre_x
         final_y = kalman_y if used_kalman else pre_y
+        if not pixels.inside_canonical((final_x, final_y)):
+            self._reset_temporal_state()
+            return TrackingResult(detected=False, reason="tip_outside_image",
+                                  cnn_x=cnn_x, cnn_y=cnn_y, cnn_peak_value=cnn_peak_value)
 
         self.image_history.append({"image": image_array, "encoder_tip": encoder_tip if valid_encoder_tip(encoder_tip) else None})
         self.tracking_history.append({"final_x": final_x, "final_y": final_y, "encoder_tip": encoder_tip if valid_encoder_tip(encoder_tip) else None})
@@ -477,9 +575,13 @@ class NeedleRealtimeTracker:
             reason=selected.get("selection_reason", "final_score"),
             visible_run_count=self.visible_run_count,
             cnn_value=selected.get("cnn_value"),
+            previous_cnn_value=selected.get("previous_cnn_value"),
             final_score=selected.get("final_score"),
             displacement_error_px=selected.get("displacement_error_px"),
             trajectory_score=selected.get("trajectory_score"),
+            cnn_x=cnn_x,
+            cnn_y=cnn_y,
+            cnn_peak_value=cnn_peak_value,
         )
 
     def draw_overlay(self, frame, result: TrackingResult, final_only: bool = True):
@@ -497,10 +599,11 @@ class NeedleRealtimeTracker:
         marker_scale = max(0.5, min(scale_x, scale_y))
 
         def native_point(x_coord, y_coord):
-            return (
-                int(round(float(x_coord) * scale_x)),
-                int(round(float(y_coord) * scale_y)),
-            )
+            raster = pixels.raster_point((x_coord, y_coord), output.shape)
+            if raster is not None:
+                return raster
+            x, y = pixels.from_canonical((x_coord, y_coord), output.shape)
+            return int(round(x)), int(round(y))
 
         if result.detected and result.final_x is not None and result.final_y is not None:
             x, y = native_point(result.final_x, result.final_y)
@@ -534,17 +637,26 @@ class NeedleRealtimeTracker:
             cv2.putText(output, f"cnn={result.cnn_value:.3f} kalman={result.used_kalman}", native_point(10, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * marker_scale, (255, 255, 255), 1)
         return output
 
-    def _prepare_canonical_gray(self, frame):
-        """Convert to grayscale and create the canonical 512x512 working image."""
+    def _prepare_native_gray(self, frame):
+        """Keep source dimensions: canonical 512 is a coordinate system only."""
+        pixels.image_shape(frame.shape)
+        if frame.dtype != np.uint8 or frame.ndim not in (2, 3):
+            raise ValueError("Tracker input must be a nonempty uint8 grayscale/BGR image")
         if frame.ndim == 3:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         else:
             gray = frame
-        return cv2.resize(gray, (CANONICAL_SIZE, CANONICAL_SIZE), interpolation=cv2.INTER_LINEAR)
+        return np.ascontiguousarray(gray)
 
-    def _model_input_array(self, canonical_gray):
-        """Resize canonical data to the network input and normalize to [0, 1]."""
-        small = cv2.resize(canonical_gray, (self.image_size, self.image_size), interpolation=cv2.INTER_LINEAR)
+    def _model_input_array(self, gray):
+        """One native-to-model resize, using the training script's PIL bilinear.
+
+        Do not add a 512x512 intermediate or letterboxing: both alter the input
+        evidence relative to a direct square resize. Label/peak coordinates keep
+        the training size-ratio convention in pixel_coordinates.py.
+        """
+        small = np.asarray(Image.fromarray(gray).resize(
+            (self.image_size, self.image_size), getattr(Image, "Resampling", Image).BILINEAR))
         return small.astype(np.float32) / 255.0
 
     def _encoder_tip_tuple(self, encoder_state: EncoderState):
@@ -557,15 +669,37 @@ class NeedleRealtimeTracker:
         args = self.args
         encoder_valid = valid_encoder_tip(encoder_tip)
         encoder_x = encoder_y = None
-        score_map = args.cnn_weight * cnn_map + args.motion_weight * motion_map
-        if encoder_valid:
+        adjust_roi_active = self.adjust_roi_512 is not None
+        if adjust_roi_active:
+            # The CNN remains the base image evidence.  Do not add the absolute
+            # encoder Gaussian or the general motion/trajectory priors: tissue
+            # resistance can make the real tip diverge substantially from them.
+            score_map = args.cnn_weight * cnn_map
+            roi_x, roi_y, roi_radius = self.adjust_roi_512
+            if self.adjust_follow_encoder_center:
+                # Without a usable encoder, the moving circle is undefined.
+                # Do not silently search the obsolete press-time circle or the
+                # whole image. The ROS receiver also checks age and image size.
+                if not encoder_valid:
+                    return None, None, False, None, None
+                roi_x, roi_y = encoder_tip
+            candidate_mask = circular_mask(
+                roi_x,
+                roi_y,
+                self.image_size,
+                roi_radius,
+            )
+            if encoder_valid:
+                encoder_x, encoder_y = encoder_tip
+        else:
+            score_map = args.cnn_weight * cnn_map + args.motion_weight * motion_map
+        if encoder_valid and not adjust_roi_active:
             encoder_x, encoder_y = encoder_tip
             score_map = score_map + args.tip_weight * gaussian_tip_prior(encoder_x, encoder_y, self.image_size, args.tip_sigma_px)
             candidate_mask = circular_mask(encoder_x, encoder_y, self.image_size, args.radius_px)
-        else:
+        elif not adjust_roi_active:
             candidate_mask = np.ones_like(score_map, dtype=bool)
 
-        scale_back = CANONICAL_SIZE / self.image_size
         previous_position = None
         if self.tracking_history:
             previous_position = (self.tracking_history[-1]["final_x"], self.tracking_history[-1]["final_y"])
@@ -575,13 +709,25 @@ class NeedleRealtimeTracker:
             previous_encoder_x, previous_encoder_y = self.tracking_history[-1]["encoder_tip"]
             encoder_delta_from_previous = math.hypot(encoder_x - previous_encoder_x, encoder_y - previous_encoder_y)
 
-        expected_position = expected_position_from_encoder_history(self.tracking_history, encoder_tip) if encoder_valid else None
-        trajectory_prior = trajectory_prior_from_history(self.tracking_history, encoder_tip, args) if encoder_valid and args.trajectory_weight > 0 else None
+        relative_prior_enabled = bool(
+            adjust_roi_active and self.adjust_relative_motion_enabled
+        )
+        expected_position = (
+            expected_position_from_encoder_history(self.tracking_history, encoder_tip)
+            if encoder_valid and (not adjust_roi_active or relative_prior_enabled)
+            else None
+        )
+        trajectory_prior = (
+            trajectory_prior_from_history(self.tracking_history, encoder_tip, args)
+            if encoder_valid
+            and not adjust_roi_active
+            and args.trajectory_weight > 0
+            else None
+        )
 
         candidates = []
         for rank, (small_x, small_y, combined_value) in enumerate(topk_points(score_map, candidate_mask, args.topk, args.nms_radius), 1):
-            candidate_x = small_x * scale_back
-            candidate_y = small_y * scale_back
+            candidate_x, candidate_y = pixels.to_canonical((small_x, small_y), cnn_map.shape)
             cnn_value = float(cnn_map[small_y, small_x])
             tip_value = 0.0
             if encoder_valid:
@@ -589,15 +735,32 @@ class NeedleRealtimeTracker:
                 tip_value = math.exp(-(tip_distance * tip_distance) / (2.0 * args.tip_sigma_px * args.tip_sigma_px))
             displacement_error = None
             displacement_penalty = 0.0
+            displacement_score = 0.0
             if expected_position is not None:
                 displacement_error = math.hypot(candidate_x - expected_position[0], candidate_y - expected_position[1])
-                displacement_penalty = min(displacement_error / max(args.displacement_sigma_px, 1e-6), args.displacement_penalty_cap)
+                if args.displacement_mode == "gaussian":
+                    # Positive consistency score, matching the P68 report.
+                    # No history means no score, not exp(0)=1 by default.
+                    displacement_score = math.exp(-displacement_error ** 2
+                        / (2.0 * args.displacement_sigma_px ** 2))
+                else:
+                    # Retain the former capped linear penalty for explicit
+                    # historical comparisons; it is not the current default.
+                    displacement_penalty = min(displacement_error / args.displacement_sigma_px, args.displacement_penalty_cap)
             previous_jump = math.hypot(candidate_x - previous_position[0], candidate_y - previous_position[1]) if previous_position else None
             trajectory_score = 0.0
             if trajectory_prior is not None:
                 trajectory_distance = distance_to_trajectory_line(candidate_x, candidate_y, trajectory_prior)
                 trajectory_score = math.exp(-(trajectory_distance * trajectory_distance) / (2.0 * args.trajectory_sigma_px * args.trajectory_sigma_px))
-            final_score = combined_value - args.displacement_weight * displacement_penalty + args.trajectory_weight * trajectory_score
+            displacement_weight = (
+                args.displacement_weight
+                if not adjust_roi_active or relative_prior_enabled
+                else 0.0
+            )
+            trajectory_weight = 0.0 if adjust_roi_active else args.trajectory_weight
+            displacement_term = (displacement_score if args.displacement_mode == "gaussian"
+                                 else -displacement_penalty)
+            final_score = combined_value + displacement_weight * displacement_term + trajectory_weight * trajectory_score
             candidates.append(
                 {
                     "rank": rank,
@@ -607,25 +770,38 @@ class NeedleRealtimeTracker:
                     "cnn_value": cnn_value,
                     "tip_value": tip_value,
                     "displacement_error_px": displacement_error,
+                    "displacement_score": displacement_score if expected_position is not None and args.displacement_mode == "gaussian" else None,
                     "previous_jump_px": previous_jump,
                     "trajectory_score": trajectory_score,
                 }
             )
 
         if not candidates:
-            y_coord, x_coord = np.unravel_index(int(np.argmax(score_map)), score_map.shape)
-            candidates.append({"x": x_coord * scale_back, "y": y_coord * scale_back, "final_score": float(score_map[y_coord, x_coord]), "cnn_value": float(cnn_map[y_coord, x_coord]), "displacement_error_px": None, "previous_jump_px": None, "trajectory_score": 0.0})
+            # An empty ROI is not permission to select a peak outside it. This
+            # previously fell back to a global argmax at an unrelated location.
+            return None, expected_position, encoder_valid, encoder_x, encoder_y
 
         selected = max(candidates, key=lambda candidate: candidate["final_score"])
         selected["selection_reason"] = "final_score"
+
+        # Reject a large candidate jump when the encoder has barely moved.
+        # Compare the selected candidate against the previous FINAL point before
+        # replacing it or applying Kalman. Small candidate refinements remain
+        # allowed even at zero encoder motion. Both distances use canonical-512
+        # pixels. Since 2026-11-10 both boundaries are inclusive: encoder motion
+        # <=5 and candidate jump >=30, in normal AND Adjust modes.
         if (
-            previous_position is not None
+            self.cnn_static_hold_enabled
+            and previous_position is not None
             and encoder_delta_from_previous is not None
             and encoder_delta_from_previous <= self.encoder_static_hold_threshold_px
             and selected["previous_jump_px"] is not None
             and selected["previous_jump_px"] >= self.encoder_static_hold_min_jump_px
         ):
             selected = dict(selected)
+            selected["previous_cnn_value"] = sample_map_at_512(
+                cnn_map, previous_position[0], previous_position[1]
+            )
             selected["x"], selected["y"] = previous_position
             selected["previous_jump_px"] = 0.0
             selected["selection_reason"] = "encoder_static_hold"

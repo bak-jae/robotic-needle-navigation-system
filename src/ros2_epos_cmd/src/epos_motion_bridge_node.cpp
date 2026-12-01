@@ -1,13 +1,16 @@
 // Copyright 2026 Pusan National University, Advanced Robotics Lab
 // SPDX-License-Identifier: LicenseRef-PNU-ARL-Academic-Research-Only-1.0
+
 //----------------------------------------------------------------------------
 // ROS2 node: subscribe to command topics, command EPOS, publish encoder state
 //----------------------------------------------------------------------------
 
 #include <cmath>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/bool.hpp"
@@ -56,7 +59,9 @@ public:
     declare_parameter<int>("linear_encoder_cpr", 2048);
     declare_parameter<bool>("linear_invert_direction", false);
     declare_parameter<bool>("linear_absolute", true);
-    declare_parameter<int>("linear_profile_velocity", 2000);
+    // Default to 60 mm/s for the configured 2 mm/rev lead and 57/13 gearbox:
+    // 60 * 60 * (57/13) / 2 = 7892.3 motor rpm.
+    declare_parameter<int>("linear_profile_velocity", 7892);
     declare_parameter<int>("linear_profile_acceleration", 4000);
     declare_parameter<int>("linear_profile_deceleration", 4000);
     declare_parameter<bool>("linear_define_zero_on_start", true);
@@ -71,7 +76,9 @@ public:
     declare_parameter<int>("fast_profile_velocity", 4000);
     declare_parameter<int>("fast_profile_acceleration", 8000);
     declare_parameter<int>("fast_profile_deceleration", 8000);
-    declare_parameter<int>("linear_fast_profile_velocity", 10000);
+    // Fast-mode is retained for its separate acceleration/deceleration
+    // profile, but it must not silently exceed the requested 60 mm/s speed.
+    declare_parameter<int>("linear_fast_profile_velocity", 7892);
     declare_parameter<int>("linear_fast_profile_acceleration", 16000);
     declare_parameter<int>("linear_fast_profile_deceleration", 16000);
 
@@ -284,14 +291,26 @@ private:
     }
     if (isFault)
     {
+      // Read the EPOS device error history before clearing the fault.  The API
+      // error returned by VCS_ClearFault only describes whether that API call
+      // succeeded; it does not identify the drive fault that disabled the axis.
+      RCLCPP_ERROR(get_logger(), "%s fault is active during startup", axis.name);
+      DumpDeviceErrorHistory(axis, "startup-before-clear");
+
       if (VCS_ClearFault(key_handle_, axis.node_id, &errorCode) == 0)
       {
         RCLCPP_ERROR(get_logger(), "%s ClearFault failed: 0x%08x %s",
                      axis.name, errorCode, ErrorInfo(errorCode).c_str());
         return false;
       }
+      RCLCPP_WARN(get_logger(), "%s startup fault cleared", axis.name);
     }
 
+    // Never configure an enabled drive.  EPOS retains object 0x607A (Target
+    // position) across a bridge restart.  Enabling the axis before replacing
+    // that object can reactivate a target left by the previous process.  Halt
+    // any still-running profile first, then keep the power stage disabled until
+    // ConfigureAxis has synchronized target position with actual position.
     int isEnabled = 0;
     if (VCS_GetEnableState(key_handle_, axis.node_id, &isEnabled, &errorCode) == 0)
     {
@@ -299,16 +318,71 @@ private:
                    axis.name, errorCode, ErrorInfo(errorCode).c_str());
       return false;
     }
-    if (!isEnabled)
+    if (isEnabled)
     {
-      if (VCS_SetEnableState(key_handle_, axis.node_id, &errorCode) == 0)
+      if (VCS_HaltPositionMovement(key_handle_, axis.node_id, &errorCode) == 0)
       {
-        RCLCPP_ERROR(get_logger(), "%s SetEnableState failed: 0x%08x %s",
+        RCLCPP_ERROR(get_logger(), "%s HaltPositionMovement failed: 0x%08x %s",
                      axis.name, errorCode, ErrorInfo(errorCode).c_str());
         return false;
       }
+      if (VCS_SetDisableState(key_handle_, axis.node_id, &errorCode) == 0)
+      {
+        RCLCPP_ERROR(get_logger(), "%s SetDisableState failed: 0x%08x %s",
+                     axis.name, errorCode, ErrorInfo(errorCode).c_str());
+        return false;
+      }
+      RCLCPP_INFO(get_logger(), "%s disabled for startup target synchronization", axis.name);
     }
 
+    // PrepareAxis leaves the drive disabled and without an active fault.
+    // Remember that state so LogAxisStatus can identify the next 0 -> 1 fault
+    // transition and avoid printing the same history every 500 ms.
+    last_fault_state_[axis.node_id] = false;
+    return true;
+  }
+
+  bool SynchronizeTargetPosition(
+    const AxisConfig & axis, int positionIs, const char * context)
+  {
+    // Write CiA 402 object 0x607A directly. This changes the stored target but,
+    // unlike VCS_MoveToPosition, does not request that the motor move.
+    unsigned int errorCode = 0;
+    std::int32_t synchronizedTarget = static_cast<std::int32_t>(positionIs);
+    unsigned int bytesWritten = 0;
+    if (VCS_SetObject(
+          key_handle_, axis.node_id, 0x607A, 0x00, &synchronizedTarget,
+          sizeof(synchronizedTarget), &bytesWritten, &errorCode) == 0 ||
+        bytesWritten != sizeof(synchronizedTarget))
+    {
+      RCLCPP_ERROR(
+        get_logger(),
+        "%s target synchronization failed context=%s: wrote=%u expected=%zu "
+        "error=0x%08x %s",
+        axis.name, context, bytesWritten, sizeof(synchronizedTarget), errorCode,
+        ErrorInfo(errorCode).c_str());
+      return false;
+    }
+
+    std::int32_t verifiedTarget = 0;
+    unsigned int bytesRead = 0;
+    if (VCS_GetObject(
+          key_handle_, axis.node_id, 0x607A, 0x00, &verifiedTarget,
+          sizeof(verifiedTarget), &bytesRead, &errorCode) == 0 ||
+        bytesRead != sizeof(verifiedTarget) || verifiedTarget != synchronizedTarget)
+    {
+      RCLCPP_ERROR(
+        get_logger(),
+        "%s target synchronization verification failed context=%s: "
+        "actual=%d target=%d read=%u expected=%zu error=0x%08x %s",
+        axis.name, context, positionIs, static_cast<int>(verifiedTarget), bytesRead,
+        sizeof(verifiedTarget), errorCode, ErrorInfo(errorCode).c_str());
+      return false;
+    }
+
+    RCLCPP_INFO(
+      get_logger(), "%s target synchronized to actual position %d counts context=%s",
+      axis.name, positionIs, context);
     return true;
   }
 
@@ -331,8 +405,41 @@ private:
       return false;
     }
 
+    // DefinePosition is accepted by this EPOS only while the axis is enabled.
+    // Before enabling, replace any target retained from the previous bridge with
+    // the current physical position. Enabling therefore begins with zero
+    // following error and cannot resume the old absolute command.
+    int positionIs = 0;
+    if (VCS_GetPositionIs(key_handle_, axis.node_id, &positionIs, &errorCode) == 0)
+    {
+      RCLCPP_ERROR(get_logger(), "%s GetPositionIs before enable failed: 0x%08x %s",
+                   axis.name, errorCode, ErrorInfo(errorCode).c_str());
+      return false;
+    }
+    if (!SynchronizeTargetPosition(axis, positionIs, "before-enable"))
+    {
+      return false;
+    }
+
+    if (VCS_SetEnableState(key_handle_, axis.node_id, &errorCode) == 0)
+    {
+      RCLCPP_ERROR(get_logger(), "%s SetEnableState failed: 0x%08x %s",
+                   axis.name, errorCode, ErrorInfo(errorCode).c_str());
+      return false;
+    }
+
     if (axis.define_zero_on_start)
     {
+      // Hold position while changing the coordinate reference. Immediately
+      // after DefinePosition the actual count becomes zero but 0x607A may still
+      // contain the pre-zero count; the halt prevents that transient mismatch
+      // from becoming motion while the target is synchronized a second time.
+      if (VCS_HaltPositionMovement(key_handle_, axis.node_id, &errorCode) == 0)
+      {
+        RCLCPP_ERROR(get_logger(), "%s startup halt failed: 0x%08x %s",
+                     axis.name, errorCode, ErrorInfo(errorCode).c_str());
+        return false;
+      }
       if (VCS_DefinePosition(key_handle_, axis.node_id, 0, &errorCode) == 0)
       {
         RCLCPP_ERROR(get_logger(), "%s DefinePosition failed: 0x%08x %s",
@@ -340,6 +447,32 @@ private:
         return false;
       }
       RCLCPP_INFO(get_logger(), "%s position defined as zero", axis.name);
+
+      if (VCS_GetPositionIs(key_handle_, axis.node_id, &positionIs, &errorCode) == 0)
+      {
+        RCLCPP_ERROR(get_logger(), "%s GetPositionIs after zero failed: 0x%08x %s",
+                     axis.name, errorCode, ErrorInfo(errorCode).c_str());
+        return false;
+      }
+      if (!SynchronizeTargetPosition(axis, positionIs, "after-define-zero"))
+      {
+        return false;
+      }
+    }
+
+    int isFault = 0;
+    if (VCS_GetFaultState(key_handle_, axis.node_id, &isFault, &errorCode) == 0)
+    {
+      RCLCPP_ERROR(get_logger(), "%s GetFaultState after enable failed: 0x%08x %s",
+                   axis.name, errorCode, ErrorInfo(errorCode).c_str());
+      return false;
+    }
+    if (isFault)
+    {
+      RCLCPP_ERROR(get_logger(), "%s faulted immediately after synchronized enable", axis.name);
+      DumpDeviceErrorHistory(axis, "startup-after-synchronized-enable");
+      last_fault_state_[axis.node_id] = true;
+      return false;
     }
 
     return true;
@@ -356,7 +489,7 @@ private:
     return static_cast<long>(std::llround(target_counts));
   }
 
-  double CountsToUnits(const AxisConfig & axis, int counts) const
+  double CountsToUnits(const AxisConfig & axis, long counts) const
   {
     const double counts_per_rev = static_cast<double>(axis.encoder_cpr) * axis.gear_ratio;
     if (counts_per_rev == 0.0)
@@ -405,12 +538,20 @@ private:
     }
 
     long target = TargetCounts(theta_, msg->data);
+    RCLCPP_INFO(
+      get_logger(),
+      "theta command target_units=%.3f target_counts=%ld absolute=%d "
+      "profile_velocity=%d profile_acceleration=%d profile_deceleration=%d",
+      msg->data, target, theta_.absolute ? 1 : 0,
+      velocity, acceleration, deceleration);
+
     unsigned int errorCode = 0;
     int absolute = theta_.absolute ? 1 : 0;
     if (VCS_MoveToPosition(key_handle_, theta_.node_id, target, absolute, 1, &errorCode) == 0)
     {
       RCLCPP_ERROR(get_logger(), "theta MoveToPosition failed: 0x%08x %s",
                    errorCode, ErrorInfo(errorCode).c_str());
+      DumpDeviceErrorHistory(theta_, "MoveToPosition-failed");
       return;
     }
   }
@@ -436,12 +577,20 @@ private:
     }
 
     long target = TargetCounts(linear_, msg->data);
+    RCLCPP_INFO(
+      get_logger(),
+      "linear command target_units=%.3f target_counts=%ld absolute=%d fast_mode=%d "
+      "profile_velocity=%d profile_acceleration=%d profile_deceleration=%d",
+      msg->data, target, linear_.absolute ? 1 : 0, execute_fast_mode_ ? 1 : 0,
+      velocity, acceleration, deceleration);
+
     unsigned int errorCode = 0;
     int absolute = linear_.absolute ? 1 : 0;
     if (VCS_MoveToPosition(key_handle_, linear_.node_id, target, absolute, 1, &errorCode) == 0)
     {
       RCLCPP_ERROR(get_logger(), "linear MoveToPosition failed: 0x%08x %s",
                    errorCode, ErrorInfo(errorCode).c_str());
+      DumpDeviceErrorHistory(linear_, "MoveToPosition-failed");
       return;
     }
   }
@@ -596,8 +745,132 @@ private:
       return;
     }
 
+    const bool faultNow = isFault != 0;
+    const auto previousFaultIt = last_fault_state_.find(axis.node_id);
+    const bool faultWasKnown = previousFaultIt != last_fault_state_.end();
+    const bool faultWasActive = faultWasKnown && previousFaultIt->second;
+    last_fault_state_[axis.node_id] = faultNow;
+
+    // Capture a detailed snapshot only at the instant the drive changes from
+    // normal to fault.  Regular status output remains compact, while the first
+    // fault line contains the commanded target, tracking error, actual motion,
+    // current, and the active EPOS motion profile.
+    if (faultNow && !faultWasActive)
+    {
+      unsigned int snapshotErrorCode = 0;
+      long targetPosition = 0;
+      const bool targetAvailable =
+        VCS_GetTargetPosition(
+          key_handle_, axis.node_id, &targetPosition, &snapshotErrorCode) != 0;
+      if (!targetAvailable)
+      {
+        RCLCPP_WARN(
+          get_logger(), "%s GetTargetPosition during fault failed: 0x%08x %s",
+          axis.name, snapshotErrorCode, ErrorInfo(snapshotErrorCode).c_str());
+      }
+
+      // EPOS position objects are signed 32-bit values.  On 64-bit Linux the
+      // vendor API still declares the output as long*, so a negative 32-bit
+      // target may arrive without sign extension in the 64-bit long.  Normalize
+      // it explicitly before reporting target position and following error.
+      const long normalizedTargetPosition = targetAvailable
+        ? static_cast<long>(
+          static_cast<std::int32_t>(static_cast<std::uint32_t>(targetPosition)))
+        : 0;
+
+      unsigned int profileVelocity = 0;
+      unsigned int profileAcceleration = 0;
+      unsigned int profileDeceleration = 0;
+      snapshotErrorCode = 0;
+      const bool profileAvailable =
+        VCS_GetPositionProfile(
+          key_handle_, axis.node_id, &profileVelocity, &profileAcceleration,
+          &profileDeceleration, &snapshotErrorCode) != 0;
+      if (!profileAvailable)
+      {
+        RCLCPP_WARN(
+          get_logger(), "%s GetPositionProfile during fault failed: 0x%08x %s",
+          axis.name, snapshotErrorCode, ErrorInfo(snapshotErrorCode).c_str());
+      }
+
+      const long positionErrorCounts =
+        targetAvailable ? normalizedTargetPosition - static_cast<long>(positionIs) : 0;
+      const double actualUnits = CountsToUnits(axis, positionIs);
+      const double targetUnits =
+        targetAvailable ? CountsToUnits(axis, normalizedTargetPosition) : 0.0;
+      const double positionErrorUnits =
+        targetAvailable ? targetUnits - actualUnits : 0.0;
+
+      RCLCPP_ERROR(
+        get_logger(),
+        "%s FAULT TRANSITION enabled=%d actual_counts=%d actual_units=%.6f "
+        "target_available=%d target_counts=%ld target_units=%.6f "
+        "position_error_counts=%ld position_error_units=%.6f velocity=%d current=%d "
+        "profile_available=%d profile_velocity=%u profile_acceleration=%u "
+        "profile_deceleration=%u",
+        axis.name, isEnabled, positionIs, actualUnits,
+        targetAvailable ? 1 : 0, normalizedTargetPosition, targetUnits,
+        positionErrorCounts, positionErrorUnits, velocityIs, currentIs,
+        profileAvailable ? 1 : 0, profileVelocity, profileAcceleration,
+        profileDeceleration);
+
+      DumpDeviceErrorHistory(axis, "runtime-fault-transition");
+    }
+
     RCLCPP_INFO(get_logger(), "%s status enabled=%d fault=%d pos=%d vel=%d current=%d",
                 axis.name, isEnabled, isFault, positionIs, velocityIs, currentIs);
+  }
+
+  void DumpDeviceErrorHistory(const AxisConfig & axis, const char * context)
+  {
+    unsigned int apiErrorCode = 0;
+    unsigned char deviceErrorCount = 0;
+    if (VCS_GetNbOfDeviceError(
+          key_handle_, axis.node_id, &deviceErrorCount, &apiErrorCode) == 0)
+    {
+      RCLCPP_ERROR(
+        get_logger(), "%s GetNbOfDeviceError failed context=%s: 0x%08x %s",
+        axis.name, context, apiErrorCode, ErrorInfo(apiErrorCode).c_str());
+      return;
+    }
+
+    if (deviceErrorCount == 0)
+    {
+      RCLCPP_WARN(
+        get_logger(), "%s device error history is empty context=%s",
+        axis.name, context);
+      return;
+    }
+
+    RCLCPP_ERROR(
+      get_logger(), "%s device error history context=%s count=%u",
+      axis.name, context, static_cast<unsigned int>(deviceErrorCount));
+
+    for (unsigned int index = 1;
+         index <= static_cast<unsigned int>(deviceErrorCount); ++index)
+    {
+      unsigned int deviceErrorCode = 0;
+      apiErrorCode = 0;
+      if (VCS_GetDeviceErrorCode(
+            key_handle_, axis.node_id, static_cast<unsigned char>(index),
+            &deviceErrorCode, &apiErrorCode) == 0)
+      {
+        RCLCPP_ERROR(
+          get_logger(),
+          "%s GetDeviceErrorCode failed context=%s index=%u: 0x%08x %s",
+          axis.name, context, index, apiErrorCode, ErrorInfo(apiErrorCode).c_str());
+        continue;
+      }
+
+      std::string deviceErrorInfo = ErrorInfo(deviceErrorCode);
+      if (deviceErrorInfo.empty())
+      {
+        deviceErrorInfo = "(no error text available)";
+      }
+      RCLCPP_ERROR(
+        get_logger(), "%s DEVICE ERROR context=%s index=%u code=0x%08x info=%s",
+        axis.name, context, index, deviceErrorCode, deviceErrorInfo.c_str());
+    }
   }
 
 private:
@@ -625,6 +898,7 @@ private:
   int linear_fast_profile_velocity_ = 0;
   int linear_fast_profile_acceleration_ = 0;
   int linear_fast_profile_deceleration_ = 0;
+  std::unordered_map<unsigned short, bool> last_fault_state_;
   AxisConfig theta_;
   AxisConfig linear_;
   bool ready_ = false;

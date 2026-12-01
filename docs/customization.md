@@ -19,6 +19,7 @@ The code is uploadable now, but the following values are intentionally easy to c
 | Recording directory | `NEEDLE_RECORD_DIR` | repository-local ignored runtime directory |
 | Tracker Python | `NEEDLE_TRACKER_PYTHON` | repository-local `.venv-needle-tracker/bin/python` |
 | Tracker checkpoint | `NEEDLE_MODEL` or `tracker_runtime/best_model.pt` | not included; exact SmallUNet state_dict required |
+| Registration file | `NEEDLE_PROBE_TO_IMAGE` or a loaded scene node | current laboratory file included; fallback `config/ProbeToImage.h5` |
 | Registration transform names/hierarchy | Slicer scene and registration doc | manual post-registration step |
 | Dependency commits | `verified-environment.md` | pinned to the current machine |
 

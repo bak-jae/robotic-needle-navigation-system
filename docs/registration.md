@@ -42,3 +42,9 @@ current compatibility version.
 Save the Slicer scene or record the exact hierarchy after successful registration. A future
 version can add explicit transform selectors and validation without changing the motor topic
 contract.
+
+The current laboratory fiducial-registration file is included at `config/ProbeToImage.h5`.
+It applies to the original mechanism/probe mounting. Use a new registration when the
+mechanism, probe mounting, or coordinate convention changes. For recognized PLUS geometry profiles, the optional legacy registration adapter
+composes the original mapping into the current image geometry; disable it after a new
+calibration. See the [geometry helper guide](../slicer_modules/NeedleNavigation/NeedleNavigationLib/README.md).

@@ -1,91 +1,112 @@
 # Needle Navigation Slicer module
 
-`NeedleNavigation.py` embeds the existing `preview_move_capture.py` control interface in
-3D Slicer and adds an out-of-process needle-tip detection pipeline. It does not open a
-separate tracking window.
+This is the current laboratory module, with an English UI embedded in 3D Slicer.
+It reuses `src/ros2_epos_cmd/scripts/preview_move_capture.py` and launches the
+adjacent ROS 2 tracker as a separate process. No separate tracking window opens.
+The current registration and PLUS XML are bundled in `config`; trained checkpoints
+and recorded experiments are excluded.
 
-## Responsibilities
+## Installation and local configuration
 
-The module:
+1. Add this repository's `slicer_modules` directory to **Edit > Application Settings >
+   Modules > Additional module paths**, then restart Slicer.
+2. Prepare ROS 2 Humble, SlicerROS2, OpenIGTLinkIF, and SlicerIGT as described in the
+   repository installation guide. Start CAN, home the axes, and launch the EPOS
+   bridge separately using the existing laboratory procedure.
+3. Before launching Slicer, set `NEEDLE_PROBE_TO_IMAGE` to your fiducial-registration
+   transform file, or load a valid `ProbeToImage` node into the scene. The bundled
+   file location is `config/ProbeToImage.h5` under this repository.
+4. Prepare the [external tracker environment](tracker_runtime/README.md), and supply
+   your checkpoint through `NEEDLE_MODEL`. Select **IGT > Needle Navigation** and the
+   incoming `Image_Reference` volume, then press **Start Tracker**.
 
-- selects the incoming OpenIGTLink scalar volume;
-- computes a full-resolution maximum projection across its Z axis;
-- publishes the projection and encoder-derived needle geometry to ROS 2;
-- starts and stops the local detector process;
-- receives the numeric detection and mono8 preview;
-- displays original and detected images in synchronized Red and Yellow Slice views.
+The embedded control script retains its existing initialization: selecting or
+reloading the module may publish theta=0 and d=0. It does not start CAN, homing, or
+an EPOS bridge. Do not run the control script separately while this module is active.
 
-CAN configuration, homing, and the EPOS bridge remain external operations. The detector
-has no publisher for motor command topics.
+## Views and coordinates
 
-## Slice presentation
+- **Red / Original:** original ultrasound, navigation boundary, encoder/preview model,
+  and selected click target.
+- **Yellow / Detection:** ultrasound, final red detection cross, green target point,
+  and the optional detection-to-selected-target arrow. Navigation boundary and
+  encoder/preview models are hidden here. The selected target stays fixed during motion.
 
-The side-by-side layout is intentional:
+Both Slices use the same SliceToRAS orientation. Derived volumes inherit the input
+IJK-to-RAS matrix and parent transform. `pixel_coordinates.py` centralizes native,
+model-128, canonical-512, and display-flip mappings so recording, inference, and
+annotations agree. The network uses a single PIL bilinear resize to 128 x 128;
+physical spacing stays attached to the native image, not the resized network input.
 
-- **Red / Original:** ultrasound plus existing motor boundary, encoder model, preview model,
-  and click point;
-- **Yellow / Detection:** ultrasound plus only the final detected tip, drawn as a red cross.
+The current PLUS profile is a padded **512 x 512** canvas, with square X/Y spacing
+`40.9/512 = 0.0798828125 mm/pixel`, Z spacing 0.2 mm. Side padding is retained.
+The earlier 479 x 512 cropped profile remains supported. An optional affine adapter
+preserves legacy registration correspondences for recognized profiles; turn it off
+when using a newly calibrated transform. See [geometry details](NeedleNavigationLib/README.md).
 
-Yellow hides `NeedleReachBoundary`, `NeedleClickPoint`, `NeedleEncoderModel`, and
-`NeedlePreviewModel` display nodes. Both views use the exact same SliceToRAS matrix. The
-derived volumes also copy the input volume's IJK-to-RAS matrix and parent transform, so image
-direction, physical pixel spacing, aspect ratio, and calibrated boundary alignment are
-preserved.
+## Motion and correction
 
-The legacy OpenCV preview uses a 180-degree NumPy flip. Detector data follows that convention;
-the module reverses the flip before placing pixels back into Slicer IJK space.
+Select a target in Red and press **Move**. **Sample Start** runs the existing sampling
+stroke/count and remains independent of correction.
 
-## Load in Slicer
+**Adjust** runs one retract/rotate/reinsert correction; **Iterative Adj.** repeats it
+for the adjacent cycle count (default 3). The goal remains the originally selected
+point. Each cycle recalculates from the latest detection and encoder state:
 
-1. Open **Edit > Application Settings > Modules**.
-2. Add `/path/to/robotic-needle-navigation-system/slicer_modules` to
-   **Additional module paths**.
-3. Restart Slicer.
-4. Select **IGT > Needle Navigation**.
-5. Select the received ultrasound scalar volume.
+1. Compute the image error and solve for a corrected angular/insertion target.
+2. Retract to a point **3 mm below the upper edge of Image_Reference**, configurable
+   through **Retract offset**. This is an image-depth reference, not a fixed 3 mm stroke.
+3. Rotate at **2 tip rpm**, then reinsert at the existing linear-speed setting
+   (default **60 mm/s**). The angular correction gain is **1.0**.
+4. Wait **0.5 s** after arrival for a new detection before the next cycle. The value
+   actually used for the next correction is recorded when recording is enabled.
 
-Do not run `preview_move_capture.py` from the Python Interactor while the module is active.
-That would create duplicate timers, ROS publishers, and possibly motor commands.
+Targets are clamped/projected to the mechanism workspace (theta 0–35 degrees,
+d 0–55 mm). Reaching a limit does not discard remaining requested cycles; correction
+uses the reachable target. There is no additional per-correction maximum angle step.
+The Adjust path considers image depth rather than rejecting lateral exits. Missing
+tracking/state, phase failures, timeouts, and **Stop** still interrupt execution.
 
-## Start detection
+The Adjust search radius is currently **100 canonical pixels**. During reinsertion
+its center follows the current encoder tip; after completion it freezes at the last
+available encoder tip until the next ordinary Move. This is separate from the normal
+encoder-centered candidate region. The tracker stays alive when the needle leaves the
+image; detection pauses and clears its temporal state until valid geometry returns.
 
-Before starting Slicer, prepare the external Python environment and supply an authorized
-checkpoint as described in [`tracker_runtime/README.md`](tracker_runtime/README.md). Then:
+The tracker publishes observations only. The Slicer module owns the correction state
+machine and sends commands through the EPOS bridge; the tracker never drives motors.
 
-1. Press **Start Tracker**.
-2. Wait for valid encoder geometry. The first ten visible frames are warmup frames.
-3. Use **Show Original + Detection in Slices** whenever another Slicer layout has replaced
-   the side-by-side view.
-4. Press **Stop Tracker** to terminate only the detector process.
+## Recording and manual evaluation
 
-The default checkpoint location is `tracker_runtime/best_model.pt`, but model files are
-ignored by Git. A replacement checkpoint must match the exact checked-in SmallUNet structure.
+| Control / feature | Saved content | Location relative to repository |
+|---|---|---|
+| **Record Start / Stop** | Input frames, encoder geometry, CNN-only and multimodal positions, timestamps and parameters | `runtime/volume_recordings/seq_*` by default; override with `NEEDLE_RECORD_DIR` |
+| Correction decision records | The detection actually selected for correction and associated state/target | Inside the active sequence recording |
+| Adjust settling-period export | Detection frames/values observed during the 0.5 s wait | Dedicated subdirectories inside the active sequence recording |
+| **Save Before / After Adjustment** | Explicit position/error measurements after linear-axis settling | `evaluation_recordings/<session>/measurements.csv` |
+| **Capture / Resume Live / Open Capture** | Frozen image, CNN/encoder/multimodal positions, source metadata | `captures/<capture>/` |
+| **Mark Actual Tip / Save Annotation** | Operator-selected actual tip and position errors | Annotation folder within the selected capture |
+| **Capture Before / After Adjustment** | Paired actual-tip / target comparison | `capture_adjust comparison/<pair>/` |
+| Per-cycle review | Arrival images for cycle 0 and each correction, manual annotations on selected cycle | `cycle_evaluation/<run>/cycle_*` |
 
-## ROS topic contract
+Saving measurements is explicit; **Record Start** does not replace the before/after
+measurement buttons. Per-frame tracker outputs are observations, while the correction
+record identifies the exact observation used by the controller. Actual-tip references
+come from manual annotations and are distinct from algorithm outputs.
 
-| Topic | ROS type | Direction | Payload |
-|---|---|---|---|
-| `/ultrasound/projection/max` | `sensor_msgs/msg/Image` | module → tracker | native-size `mono8` maximum projection |
-| `/needle/encoder/geometry_px` | `std_msgs/msg/Float64MultiArray` | module → tracker | `[frame, tip_x, tip_y, base_x, base_y, width, height]` in native pixels |
-| `/needle/tracking/result_px` | `std_msgs/msg/Float64MultiArray` | tracker → module | `[image_seq, encoder_frame, detected, x_512, y_512, cnn, used_kalman, visible_run]` |
-| `/needle/tracking/overlay` | `sensor_msgs/msg/Image` | tracker → module | native-size `mono8` preview |
+These directories and local IPC files are ignored by Git. Recording indexes continue
+from the highest existing sequence; a local `.sequence_start_index` marker can set a
+numbering floor. It is not part of the distributed source.
 
-`NaN` tip/base coordinates mean that registration is unavailable or the encoder needle is
-outside the image. The tracker clears temporal state instead of returning a stale result.
+## Reload and diagnostics
 
-## Important compatibility behavior
+Enable **Developer mode** in Slicer application settings and use the module's **Reload**
+control. Restart **Start Tracker** after tracker-source changes; it runs in a separate
+Python process. Finish motion and stop the tracker before reloading.
 
-The embedded legacy widget preserves its original initialization behavior. Selecting this
-module may publish theta=0 and d=0 if the EPOS bridge is already running. Establish a safe
-hardware state before selecting or reloading the module.
+Topic names and array layouts are documented in [`docs/topics.md`](../../docs/topics.md).
+Common issues are covered in [`docs/troubleshooting.md`](../../docs/troubleshooting.md).
 
-## Diagnostics
-
-```bash
-ros2 node list
-ros2 node info /needle_tracker_node
-ros2 topic hz /ultrasound/projection/max
-ros2 topic echo /needle/encoder/geometry_px
-ros2 topic echo /needle/tracking/result_px
-ros2 topic hz /needle/tracking/overlay
-```
+For the full current settings and PC-transfer instructions, see
+[`config/README.md`](../../config/README.md). The bundled registration applies to
+the original mechanism and probe mounting.
