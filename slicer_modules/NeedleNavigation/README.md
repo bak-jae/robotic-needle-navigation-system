@@ -38,11 +38,9 @@ model-128, canonical-512, and display-flip mappings so recording, inference, and
 annotations agree. The network uses a single PIL bilinear resize to 128 x 128;
 physical spacing stays attached to the native image, not the resized network input.
 
-The current PLUS profile is a padded **512 x 512** canvas, with square X/Y spacing
-`40.9/512 = 0.0798828125 mm/pixel`, Z spacing 0.2 mm. Side padding is retained.
-The earlier 479 x 512 cropped profile remains supported. An optional affine adapter
-preserves legacy registration correspondences for recognized profiles; turn it off
-when using a newly calibrated transform. See [geometry details](NeedleNavigationLib/README.md).
+The module preserves image spacing, orientation and side padding for both full-canvas
+and cropped input. When using a transform calibrated for the current image, disable
+legacy registration adaptation. See the [geometry guide](NeedleNavigationLib/README.md).
 
 ## Motion and correction
 
@@ -54,18 +52,13 @@ for the adjacent cycle count (default 3). The goal remains the originally select
 point. Each cycle recalculates from the latest detection and encoder state:
 
 1. Compute the image error and solve for a corrected angular/insertion target.
-2. Retract to a point **3 mm below the upper edge of Image_Reference**, configurable
-   through **Retract offset**. This is an image-depth reference, not a fixed 3 mm stroke.
-3. Rotate at **2 tip rpm**, then reinsert at the existing linear-speed setting
-   (default **60 mm/s**). The angular correction gain is **1.0**.
+2. Retract to the depth selected by **Retract offset**, measured below the upper edge of the reference image.
+3. Rotate and reinsert toward the corrected position.
 4. Wait **0.5 s** after arrival for a new detection before the next cycle. The value
    actually used for the next correction is recorded when recording is enabled.
 
-Targets are clamped/projected to the mechanism workspace (theta 0–35 degrees,
-d 0–55 mm). Reaching a limit does not discard remaining requested cycles; correction
-uses the reachable target. There is no additional per-correction maximum angle step.
-The Adjust path considers image depth rather than rejecting lateral exits. Missing
-tracking/state, phase failures, timeouts, and **Stop** still interrupt execution.
+The plan uses the reachable part of the correction. The **Status** row reports
+the current phase and any interruption, including loss of tracking or stale feedback.
 
 The Adjust search radius is currently **100 canonical pixels**. During reinsertion
 its center follows the current encoder tip; after completion it freezes at the last
@@ -107,6 +100,6 @@ Python process. Finish motion and stop the tracker before reloading.
 Topic names and array layouts are documented in [`docs/topics.md`](../../docs/topics.md).
 Common issues are covered in [`docs/troubleshooting.md`](../../docs/troubleshooting.md).
 
-For the full current settings and PC-transfer instructions, see
+For setup on a different workstation, see
 [`config/README.md`](../../config/README.md). The bundled registration applies to
 the original mechanism and probe mounting.
