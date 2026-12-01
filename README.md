@@ -97,6 +97,13 @@ frames. Correction decisions and settling-period frames are retained separately.
 Captures support manual actual-tip annotation and before/after or per-cycle review.
 See the [module guide](slicer_modules/NeedleNavigation/README.md).
 
+## Current settings and PC transfer
+
+The [complete setup guide](config/README.md) includes the current registration,
+PLUS XML, motor configuration, algorithm thresholds, and environment helper.
+The [settings inventory](config/current_settings.json) lists the code defaults.
+Trained model weights still need to be supplied separately.
+
 ## Configuration
 
 - Motor, CAN, and topic parameters: `src/ros2_epos_cmd/config/epos.yaml`
@@ -106,7 +113,7 @@ See the [module guide](slicer_modules/NeedleNavigation/README.md).
   `runtime/volume_recordings`
 - Registration: load your own `ProbeToImage` scene transform, or set
   `NEEDLE_PROBE_TO_IMAGE` before starting Slicer. The fallback path is
-  `config/registration/ProbeToImage.h5`; the calibration file is not distributed.
+  `config/ProbeToImage.h5`; the current laboratory calibration is included.
 - EPOS SDK path: standard `/opt/EposCmdLib_6.8.1.0` location or `EPOS_CMD_ROOT`
 
 ## License and third-party software
