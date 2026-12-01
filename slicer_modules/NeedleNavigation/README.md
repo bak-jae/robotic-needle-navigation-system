@@ -3,7 +3,8 @@
 This is the current laboratory module, with an English UI embedded in 3D Slicer.
 It reuses `src/ros2_epos_cmd/scripts/preview_move_capture.py` and launches the
 adjacent ROS 2 tracker as a separate process. No separate tracking window opens.
-Trained checkpoints, measured registrations, and recorded experiments are excluded.
+The current registration and PLUS XML are bundled in `config`; trained checkpoints
+and recorded experiments are excluded.
 
 ## Installation and local configuration
 
@@ -13,8 +14,8 @@ Trained checkpoints, measured registrations, and recorded experiments are exclud
    repository installation guide. Start CAN, home the axes, and launch the EPOS
    bridge separately using the existing laboratory procedure.
 3. Before launching Slicer, set `NEEDLE_PROBE_TO_IMAGE` to your fiducial-registration
-   transform file, or load a valid `ProbeToImage` node into the scene. The fallback
-   file location is `config/registration/ProbeToImage.h5` under this repository.
+   transform file, or load a valid `ProbeToImage` node into the scene. The bundled
+   file location is `config/ProbeToImage.h5` under this repository.
 4. Prepare the [external tracker environment](tracker_runtime/README.md), and supply
    your checkpoint through `NEEDLE_MODEL`. Select **IGT > Needle Navigation** and the
    incoming `Image_Reference` volume, then press **Start Tracker**.
@@ -105,3 +106,7 @@ Python process. Finish motion and stop the tracker before reloading.
 
 Topic names and array layouts are documented in [`docs/topics.md`](../../docs/topics.md).
 Common issues are covered in [`docs/troubleshooting.md`](../../docs/troubleshooting.md).
+
+For the full current settings and PC-transfer instructions, see
+[`config/README.md`](../../config/README.md). The bundled registration applies to
+the original mechanism and probe mounting.

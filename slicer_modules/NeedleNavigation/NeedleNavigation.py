@@ -6,7 +6,8 @@
 The Slicer process owns MRML geometry, motor command sequencing and the English
 control UI. PyTorch inference lives in tracker_runtime's independent ROS process.
 Helper modules are loaded from adjacent paths to support Slicer developer reload.
-Local checkpoints, measured calibration and experimental records are not shipped.
+The laboratory registration is bundled under config; checkpoints and experiment
+records remain local.
 """
 
 import __main__
@@ -120,7 +121,7 @@ AUTO_CORRECTION_MAX_CUMULATIVE_THETA_DEG = 10.0
 AUTO_CORRECTION_MAX_CUMULATIVE_D_MM = 20.0
 AUTO_CORRECTION_MIN_ERROR_IMPROVEMENT_512_PX = 0.5
 PROBE_TO_IMAGE_NODE_NAME = "ProbeToImage"
-DEFAULT_PROBE_TO_IMAGE_PATH = pathlib.Path(__file__).resolve().parents[2] / "config" / "registration" / "ProbeToImage.h5"
+DEFAULT_PROBE_TO_IMAGE_PATH = pathlib.Path(__file__).resolve().parents[2] / "config" / "ProbeToImage.h5"
 PROBE_TO_IMAGE_PATH = pathlib.Path(
     os.environ.get("NEEDLE_PROBE_TO_IMAGE", str(DEFAULT_PROBE_TO_IMAGE_PATH))
 ).expanduser()
