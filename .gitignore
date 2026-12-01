@@ -33,3 +33,19 @@ slicer_modules/NeedleNavigation/tracker_runtime/*.ckpt
 .vscode/
 *~
 .DS_Store
+
+# Local checkpoints, capture IPC, and experiment results
+.venv*/
+*.log
+captures/
+capture_adjust comparison/
+evaluation_recordings/
+.position_recording_control.json
+.capture*
+*.pre-*
+*.pt
+*.pth
+*.ckpt
+config/registration/*.h5
+cycle_evaluation/
+*.npy
