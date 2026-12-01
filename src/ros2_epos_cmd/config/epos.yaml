@@ -24,14 +24,14 @@ epos_motion_bridge_node:
     linear_invert_direction: false
     linear_absolute: true
     linear_define_zero_on_start: true
-    linear_profile_velocity: 10000
+    linear_profile_velocity: 7892
     linear_profile_acceleration: 12000
     linear_profile_deceleration: 4000
 
     fast_profile_velocity: 4000
     fast_profile_acceleration: 8000
     fast_profile_deceleration: 8000
-    linear_fast_profile_velocity: 10000
+    linear_fast_profile_velocity: 7892
     linear_fast_profile_acceleration: 16000
     linear_fast_profile_deceleration: 16000
 
