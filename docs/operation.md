@@ -52,15 +52,16 @@ After Fiducial Registration, arrange the transform hierarchy described in
 volume, and operate the existing angle/linear controls. Do not run the legacy Python script
 at the same time as the Slicer module.
 
-## 6. Start visualization-only needle detection
+## 6. Start needle detection
 
 In the **Needle Tracking** section, press **Start Tracker**. This launches the repository-local
 ROS 2 detector and switches Slicer to the side-by-side layout. Red retains navigation overlays;
-Yellow shows only ultrasound and the final red detection cross. Use **Show Original + Detection
+Yellow shows ultrasound, the final red detection cross, the selected green target, and
+the optional detection-to-target arrow. Use **Show Original + Detection
 in Slices** to restore this layout after changing views.
 
 Press **Stop Tracker** before replacing model weights. The detector does not publish motor
-commands and is not a closed-loop controller.
+commands. Operator-triggered correction is implemented in the Slicer module.
 
 ## 7. Verify before closed-loop experiments
 
@@ -77,3 +78,18 @@ ros2 topic hz /needle/tracking/overlay
 Confirm motor direction and scaling with small commands, confirm the model follows encoder
 state, and confirm the image header reports width 512, height 512, encoding `mono8`, step
 512 in the currently verified configuration.
+
+## 8. Adjust and record
+
+Select a new target in Red and press **Move**. Use **Adjust** for one correction, or
+**Iterative Adj.** with the adjacent cycle count. Each correction retracts relative
+to the Image_Reference upper edge (default offset 3 mm), rotates at 2 tip rpm,
+reinserts at the current linear-speed setting, and waits 0.5 s before redetection.
+The angle gain is 1.0 and the search radius is 100 canonical pixels.
+
+Use **Record Start** to retain per-frame encoder, CNN-only, and multimodal outputs
+and the observations used by correction. Use **Save Before Adjustment** and
+**Save After Adjustment** for explicit measurements. Use **Capture** and **Mark Actual
+Tip** for manual reference annotation; the cycle-review controls allow annotation
+of each arrival separately. Details and output directories are in the
+[module guide](../slicer_modules/NeedleNavigation/README.md).

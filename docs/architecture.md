@@ -46,9 +46,10 @@ and owns EPOS unit conversion and hardware I/O. PlusServer is a separate Windows
 
 Detection remains an independent ROS 2 node so CUDA/PyTorch work cannot block the Slicer UI.
 The node subscribes to images and encoder-derived pixel geometry, but publishes only detection
-results and a preview. There is deliberately no detector-to-bridge motor command path. Any
-future closed-loop control must be added as a separate, safety-reviewed layer with explicit
-limits and watchdog behavior.
+results, error values, and a preview. The Slicer module implements the operator-triggered
+Adjust / Iterative Adj. state machine and sends the resulting commands to the bridge.
+There is no direct detector-to-bridge motor command path. Slicer also sends Adjust ROI
+control to the tracker and records the exact observation used for each correction.
 
 The detector computes in canonical 512×512 coordinates. Its preview is restored to the native
 input dimensions, and Slicer copies the source volume's IJK-to-RAS matrix and parent transform.

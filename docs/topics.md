@@ -5,8 +5,8 @@
 | Node/process | Implemented in | Runs in | Role |
 |---|---|---|---|
 | `/epos_motion_bridge_node` | C++ `epos_motion_bridge_node.cpp` | independent ROS 2 process | Converts degree/mm commands to EPOS counts, commands EPOS4, publishes encoder-derived state |
-| Slicer ROS2 node | SlicerROS2 C++ extension + module Python | inside the Slicer process | Sends motor topics, receives state, publishes ultrasound projection |
-| `/needle_tracker_node` | Python `ros2_needle_tracker_node.py` | independent ROS 2 process started by Slicer | Subscribes to image/encoder geometry and publishes visualization-only detection outputs |
+| `/slicer` (SlicerROS2 node) | SlicerROS2 C++ extension + module Python | inside the Slicer process | Sends motor topics, receives state, publishes ultrasound projection |
+| `/needle_tracker_node` | Python `ros2_needle_tracker_node.py` | independent ROS 2 process started by Slicer | Subscribes to image/encoder geometry and publishes detection/error outputs |
 
 `ros2 launch ros2_epos_cmd needle_closed_loop.launch.py` starts
 `/epos_motion_bridge_node`. The node is compiled from C++ by `colcon`; launch does not
@@ -26,6 +26,8 @@ generate the executable at runtime.
 | `/ultrasound/projection/max` | `sensor_msgs/msg/Image` | Slicer → ROS 2 | full-resolution max projection, `mono8` |
 | `/needle/encoder/geometry_px` | `std_msgs/msg/Float64MultiArray` | Slicer → tracker | `[frame, tip_x, tip_y, base_x, base_y, width, height]` in native projection pixels |
 | `/needle/tracking/result_px` | `std_msgs/msg/Float64MultiArray` | tracker → Slicer | `[image_seq, encoder_frame, detected, x_512, y_512, cnn, used_kalman, visible_run]` |
+| `/needle/tracking/adjust_roi` | `std_msgs/msg/Float64MultiArray` | Slicer → tracker | `[enabled, center_x, center_y, radius, relative_motion, reset, follow]`; canonical pixels |
+| `/needle/tracking/error_px` | `std_msgs/msg/Float64MultiArray` | tracker → ROS 2 | `[image_seq, encoder_frame, valid, encoder_x, encoder_y, detected_x, detected_y, error_x, error_y, norm]`; detected minus encoder |
 | `/needle/tracking/overlay` | `sensor_msgs/msg/Image` | tracker → Slicer | native-size `mono8` tracking preview |
 
 The bridge performs the hardware conversion in both directions:
@@ -56,5 +58,9 @@ ros2 run rqt_image_view rqt_image_view
 ```
 
 The verified bridge state period is 30 ms (target about 33.3 Hz), and the verified
-image publisher is about 20 Hz for 512×512 mono8. Actual rates depend on Slicer UI,
+image publisher targets about 30 Hz for 512×512 mono8. Actual rates depend on Slicer UI,
 OpenIGTLink input, CPU, and ROS middleware.
+
+The motor-command topics are also used by the Slicer Adjust state machine. The
+tracker never publishes motor commands. Numeric results use canonical 512 units;
+image and encoder geometry transport retain native dimensions.

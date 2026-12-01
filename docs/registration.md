@@ -42,3 +42,8 @@ current compatibility version.
 Save the Slicer scene or record the exact hierarchy after successful registration. A future
 version can add explicit transform selectors and validation without changing the motor topic
 contract.
+
+Measured registration files are excluded from Git. Supply your own fiducial-registration
+result. For recognized PLUS geometry profiles, the optional legacy registration adapter
+composes the original mapping into the current image geometry; disable it after a new
+calibration. See the [geometry helper guide](../slicer_modules/NeedleNavigation/NeedleNavigationLib/README.md).
